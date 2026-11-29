@@ -167,3 +167,61 @@ pub(crate) fn fmt_bytes(mut amount: u64) -> String {
         idx += 1;
     }
 }
+
+/// Slot indices of the live memory blocks that accept shared suballocations,
+/// kept in ascending order.
+///
+/// Searching this index instead of every block slot keeps shared allocation
+/// independent of vacant slots and dedicated blocks, which can never satisfy a
+/// shared suballocation and accumulate over a long-lived allocator.
+#[derive(Debug, Default)]
+pub(crate) struct SharedBlockIndex(Vec<usize>);
+
+impl SharedBlockIndex {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Indexed slots in search order: highest first, as a reverse scan of every
+    /// slot would visit them.
+    pub(crate) fn search_order(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().rev().copied()
+    }
+
+    pub(crate) fn insert(&mut self, slot: usize) {
+        let position = self.0.partition_point(|&indexed| indexed < slot);
+        debug_assert_ne!(
+            self.0.get(position),
+            Some(&slot),
+            "slot {slot} is already indexed"
+        );
+        self.0.insert(position, slot);
+    }
+
+    pub(crate) fn remove(&mut self, slot: usize) {
+        let position = self.0.binary_search(&slot);
+        debug_assert!(position.is_ok(), "slot {slot} is not indexed");
+        if let Ok(position) = position {
+            self.0.remove(position);
+        }
+    }
+}
+
+#[cfg(test)]
+mod shared_block_index_tests {
+    use super::SharedBlockIndex;
+    use alloc::{vec, vec::Vec};
+
+    #[test]
+    fn keeps_ascending_slots_and_searches_highest_first() {
+        let mut index = SharedBlockIndex::default();
+        for slot in [4, 0, 9, 2] {
+            index.insert(slot);
+        }
+        assert_eq!(index.search_order().collect::<Vec<_>>(), vec![9, 4, 2, 0]);
+        index.remove(4);
+        index.remove(0);
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.search_order().collect::<Vec<_>>(), vec![9, 2]);
+    }
+}

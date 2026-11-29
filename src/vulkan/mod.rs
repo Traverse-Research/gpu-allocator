@@ -16,7 +16,7 @@ pub use visualizer::AllocatorVisualizer;
 use crate::{
     allocator::{
         AllocationType, AllocatorReport, DedicatedBlockAllocator, FreeListAllocator,
-        MemoryBlockReport, SubAllocator,
+        MemoryBlockReport, SharedBlockIndex, SubAllocator,
     },
     AllocationError, AllocationFailure, AllocationResult, AllocationSizes, AllocatorDebugSettings,
     MemoryLocation, Result,
@@ -488,7 +488,7 @@ pub(crate) struct MemoryType {
     heap_size: u64,
     active_blocks: usize,
     pub(crate) mappable: bool,
-    pub(crate) active_general_blocks: usize,
+    pub(crate) general_blocks: SharedBlockIndex,
     pub(crate) buffer_device_address: bool,
 }
 
@@ -514,18 +514,14 @@ impl MemoryType {
         };
         let dedicated_allocation = desc.allocation_scheme != AllocationScheme::GpuAllocatorManaged;
         let block_size = allocation_sizes
-            .get_memblock_size(self.mappable, self.active_general_blocks)
+            .get_memblock_size(self.mappable, self.general_blocks.len())
             .min(self.heap_size);
         let dedicated = dedicated_allocation || size > block_size;
-        let mut vacant = None;
         if !dedicated {
-            for (index, slot) in self.memory_blocks.iter_mut().enumerate().rev() {
-                let Some(block) = slot else {
-                    if vacant.is_none() {
-                        vacant = Some(index);
-                    }
-                    continue;
-                };
+            for index in self.general_blocks.search_order() {
+                let block = self.memory_blocks[index].as_mut().ok_or_else(|| {
+                    AllocationError::Internal("Indexed shared memory block is missing".into())
+                })?;
                 match block.sub_allocator.allocate(
                     size,
                     alignment,
@@ -588,10 +584,12 @@ impl MemoryType {
             }
         };
 
+        // Dedicated blocks take the lowest vacant slot, shared blocks the highest,
+        // as the former reverse scan of every slot chose them.
         let index = if dedicated {
             self.memory_blocks.iter().position(Option::is_none)
         } else {
-            vacant
+            self.memory_blocks.iter().rposition(Option::is_none)
         };
         let index = match index {
             Some(index) => {
@@ -605,7 +603,7 @@ impl MemoryType {
         };
         self.active_blocks += 1;
         if !dedicated {
-            self.active_general_blocks += 1;
+            self.general_blocks.insert(index);
         }
         let block = self.memory_blocks[index]
             .as_ref()
@@ -642,14 +640,14 @@ impl MemoryType {
         // there's always at least one block/allocator readily available).
         let is_dedicated_or_not_last_general_block =
             !mem_block.sub_allocator.supports_general_allocations()
-                || self.active_general_blocks > 1;
+                || self.general_blocks.len() > 1;
         if mem_block.sub_allocator.is_empty() && is_dedicated_or_not_last_general_block {
             let block = self.memory_blocks[block_idx]
                 .take()
                 .ok_or_else(|| AllocationError::Internal("Memory block must be Some.".into()))?;
 
             if block.sub_allocator.supports_general_allocations() {
-                self.active_general_blocks -= 1;
+                self.general_blocks.remove(block_idx);
             }
 
             self.active_blocks -= 1;
@@ -744,7 +742,7 @@ impl Allocator {
                 mappable: mem_type
                     .property_flags
                     .contains(vk::MemoryPropertyFlags::HOST_VISIBLE),
-                active_general_blocks: 0,
+                general_blocks: SharedBlockIndex::default(),
                 buffer_device_address: desc.buffer_device_address,
             })
             .collect::<Vec<_>>();
@@ -958,3 +956,6 @@ impl Drop for Allocator {
 mod contract_tests;
 #[cfg(all(test, feature = "std"))]
 mod test_support;
+
+#[cfg(all(test, feature = "std"))]
+mod shared_block_tests;
