@@ -26,7 +26,7 @@ pub use visualizer::AllocatorVisualizer;
 use crate::{
     allocator::{
         AllocationType, AllocatorReport, DedicatedBlockAllocator, FreeListAllocator,
-        MemoryBlockReport, SubAllocator,
+        MemoryBlockReport, SharedBlockIndex, SubAllocator,
     },
     AllocationError, AllocationSizes, AllocatorDebugSettings, MemoryLocation, Result,
 };
@@ -323,7 +323,7 @@ struct MemoryType {
     heap_category: HeapCategory,
     heap_properties: D3D12_HEAP_PROPERTIES,
     memory_type_index: usize,
-    active_general_blocks: usize,
+    general_blocks: SharedBlockIndex,
 }
 
 impl MemoryType {
@@ -337,7 +337,7 @@ impl MemoryType {
         let allocation_type = AllocationType::Linear;
 
         let is_host = self.heap_properties.Type != D3D12_HEAP_TYPE_DEFAULT;
-        let memblock_size = allocation_sizes.get_memblock_size(is_host, self.active_general_blocks);
+        let memblock_size = allocation_sizes.get_memblock_size(is_host, self.general_blocks.len());
 
         let size = desc.size;
         let alignment = desc.alignment;
@@ -389,9 +389,8 @@ impl MemoryType {
             });
         }
 
-        let mut empty_block_index = None;
-        for (mem_block_i, mem_block) in self.memory_blocks.iter_mut().enumerate().rev() {
-            if let Some(mem_block) = mem_block {
+        for mem_block_i in self.general_blocks.search_order() {
+            if let Some(mem_block) = &mut self.memory_blocks[mem_block_i] {
                 let allocation = mem_block.sub_allocator.allocate(
                     size,
                     alignment,
@@ -417,8 +416,10 @@ impl MemoryType {
                     Err(AllocationError::OutOfMemory) => {} // Block is full, continue search.
                     Err(err) => return Err(err),            // Unhandled error, return.
                 }
-            } else if empty_block_index.is_none() {
-                empty_block_index = Some(mem_block_i);
+            } else {
+                return Err(AllocationError::Internal(
+                    "Indexed shared memory block is missing".into(),
+                ));
             }
         }
 
@@ -430,6 +431,8 @@ impl MemoryType {
             false,
         )?;
 
+        // The highest vacant slot, as the former reverse scan of every slot found.
+        let empty_block_index = self.memory_blocks.iter().rposition(Option::is_none);
         let new_block_index = if let Some(block_index) = empty_block_index {
             self.memory_blocks[block_index] = Some(new_memory_block);
             block_index
@@ -438,7 +441,7 @@ impl MemoryType {
             self.memory_blocks.len() - 1
         };
 
-        self.active_general_blocks += 1;
+        self.general_blocks.insert(new_block_index);
 
         let mem_block = self.memory_blocks[new_block_index]
             .as_mut()
@@ -485,14 +488,14 @@ impl MemoryType {
         // there's always at least one block/allocator readily available).
         let is_dedicated_or_not_last_general_block =
             !mem_block.sub_allocator.supports_general_allocations()
-                || self.active_general_blocks > 1;
+                || self.general_blocks.len() > 1;
         if mem_block.sub_allocator.is_empty() && is_dedicated_or_not_last_general_block {
             let block = self.memory_blocks[block_idx]
                 .take()
                 .ok_or_else(|| AllocationError::Internal("Memory block must be Some.".into()))?;
 
             if block.sub_allocator.supports_general_allocations() {
-                self.active_general_blocks -= 1;
+                self.general_blocks.remove(block_idx);
             }
 
             // Note that `block` will be destroyed on `drop` here
@@ -600,7 +603,7 @@ impl Allocator {
                     heap_category,
                     heap_properties,
                     memory_type_index: i,
-                    active_general_blocks: 0,
+                    general_blocks: SharedBlockIndex::default(),
                     committed_allocations: CommittedAllocationStatistics {
                         num_allocations: 0,
                         total_size: 0,
