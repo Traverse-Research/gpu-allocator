@@ -3,16 +3,17 @@
 use alloc::sync::Arc;
 use alloc::{
     borrow::ToOwned,
+    collections::BTreeSet,
     string::{String, ToString},
     vec::Vec,
 };
 #[cfg(feature = "std")]
 use std::backtrace::Backtrace;
 #[cfg(all(feature = "std", not(feature = "hashbrown")))]
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[cfg(feature = "hashbrown")]
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashMap;
 use log::{log, Level};
 
 #[cfg(feature = "visualizer")]
@@ -21,7 +22,10 @@ pub(crate) mod visualizer;
 use super::{AllocationReport, AllocationType, SubAllocator, SubAllocatorBase};
 use crate::{AllocationError, Result};
 
-const USE_BEST_FIT: bool = true;
+/// A free chunk's position in the best-fit search: smallest first, then lowest
+/// chunk ID, so equal candidates are chosen deterministically. The (size, ID)
+/// key and lowest-ID policy are adopted from Sargun Vohra's #320.
+type FreeKey = (u64, core::num::NonZeroU64);
 
 fn align_down(val: u64, alignment: u64) -> u64 {
     val & !(alignment - 1u64)
@@ -51,7 +55,7 @@ pub struct FreeListAllocator {
     allocated: u64,
     pub(crate) chunk_id_counter: u64,
     pub(crate) chunks: HashMap<core::num::NonZeroU64, MemoryChunk>,
-    free_chunks: HashSet<core::num::NonZeroU64>,
+    free_chunks: BTreeSet<FreeKey>,
 }
 
 /// Test if two suballocations will overlap the same page.
@@ -94,8 +98,8 @@ impl FreeListAllocator {
             },
         );
 
-        let mut free_chunks = HashSet::default();
-        free_chunks.insert(initial_chunk_id);
+        let mut free_chunks = BTreeSet::new();
+        free_chunks.insert((size, initial_chunk_id));
 
         Self {
             size,
@@ -121,9 +125,9 @@ impl FreeListAllocator {
             AllocationError::Internal("New chunk id was 0, which is not allowed.".into())
         })
     }
-    /// Finds the specified `chunk_id` in the list of free chunks and removes if from the list
-    fn remove_id_from_free_list(&mut self, chunk_id: core::num::NonZeroU64) {
-        self.free_chunks.remove(&chunk_id);
+    /// Removes `chunk` from the free index; returns whether it was listed.
+    fn unlist(&mut self, chunk: &MemoryChunk) -> bool {
+        self.free_chunks.remove(&(chunk.size, chunk.chunk_id))
     }
     /// Merges two adjacent chunks. Right chunk will be merged into the left chunk
     fn merge_free_chunks(
@@ -136,7 +140,7 @@ impl FreeListAllocator {
             let chunk = self.chunks.remove(&chunk_right).ok_or_else(|| {
                 AllocationError::Internal("Chunk ID not present in chunk list.".into())
             })?;
-            self.remove_id_from_free_list(chunk.chunk_id);
+            self.unlist(&chunk);
 
             (chunk.size, chunk.next)
         };
@@ -146,8 +150,12 @@ impl FreeListAllocator {
             let chunk = self.chunks.get_mut(&chunk_left).ok_or_else(|| {
                 AllocationError::Internal("Chunk ID not present in chunk list.".into())
             })?;
+            let listed = self.free_chunks.remove(&(chunk.size, chunk.chunk_id));
             chunk.next = right_next;
             chunk.size += right_size;
+            if listed {
+                self.free_chunks.insert((chunk.size, chunk.chunk_id));
+            }
         }
 
         // Patch pointers
@@ -183,8 +191,10 @@ impl SubAllocator for FreeListAllocator {
         let mut best_aligned_size = 0u64;
         let mut best_chunk_size = 0u64;
 
-        for current_chunk_id in self.free_chunks.iter() {
-            let current_chunk = self.chunks.get(current_chunk_id).ok_or_else(|| {
+        // Candidates in (size, chunk ID) order: the first that fits is the best fit.
+        let candidates = self.free_chunks.range((size, core::num::NonZeroU64::MIN)..);
+        for &(_, current_chunk_id) in candidates {
+            let current_chunk = self.chunks.get(&current_chunk_id).ok_or_else(|| {
                 AllocationError::Internal(
                     "Chunk ID in free list is not present in chunk list.".into(),
                 )
@@ -225,22 +235,11 @@ impl SubAllocator for FreeListAllocator {
                 }
             }
 
-            if USE_BEST_FIT {
-                if best_fit_id.is_none() || current_chunk.size < best_chunk_size {
-                    best_fit_id = Some(*current_chunk_id);
-                    best_aligned_size = aligned_size;
-                    best_offset = offset;
-
-                    best_chunk_size = current_chunk.size;
-                };
-            } else {
-                best_fit_id = Some(*current_chunk_id);
-                best_aligned_size = aligned_size;
-                best_offset = offset;
-
-                best_chunk_size = current_chunk.size;
-                break;
-            }
+            best_fit_id = Some(current_chunk_id);
+            best_aligned_size = aligned_size;
+            best_offset = offset;
+            best_chunk_size = current_chunk.size;
+            break;
         }
 
         let first_fit_id = best_fit_id.ok_or(AllocationError::OutOfMemory)?;
@@ -252,6 +251,7 @@ impl SubAllocator for FreeListAllocator {
                 let free_chunk = self.chunks.get_mut(&first_fit_id).ok_or_else(|| {
                     AllocationError::Internal("Chunk ID must be in chunk list.".into())
                 })?;
+                let old_key = (free_chunk.size, first_fit_id);
                 let new_chunk = MemoryChunk {
                     chunk_id: new_chunk_id,
                     size: best_aligned_size,
@@ -267,6 +267,8 @@ impl SubAllocator for FreeListAllocator {
                 free_chunk.prev = Some(new_chunk.chunk_id);
                 free_chunk.offset += best_aligned_size;
                 free_chunk.size -= best_aligned_size;
+                self.free_chunks.insert((free_chunk.size, first_fit_id));
+                self.free_chunks.remove(&old_key);
                 new_chunk
             };
 
@@ -292,8 +294,9 @@ impl SubAllocator for FreeListAllocator {
             {
                 chunk.backtrace = backtrace;
             }
+            let key = (chunk.size, first_fit_id);
 
-            self.remove_id_from_free_list(first_fit_id);
+            self.free_chunks.remove(&key);
 
             first_fit_id
         };
@@ -322,8 +325,6 @@ impl SubAllocator for FreeListAllocator {
 
             self.allocated -= chunk.size;
 
-            self.free_chunks.insert(chunk.chunk_id);
-
             (chunk.next, chunk.prev)
         };
 
@@ -333,10 +334,17 @@ impl SubAllocator for FreeListAllocator {
             }
         }
 
-        if let Some(prev_id) = prev_id {
-            if self.chunks[&prev_id].allocation_type == AllocationType::Free {
+        // Merging into a free predecessor re-keys it; otherwise list the freed chunk.
+        let merged_into_prev = match prev_id {
+            Some(prev_id) if self.chunks[&prev_id].allocation_type == AllocationType::Free => {
                 self.merge_free_chunks(prev_id, chunk_id)?;
+                true
             }
+            _ => false,
+        };
+        if !merged_into_prev {
+            let chunk = &self.chunks[&chunk_id];
+            self.free_chunks.insert((chunk.size, chunk_id));
         }
         Ok(())
     }
@@ -439,5 +447,176 @@ impl SubAllocator for FreeListAllocator {
 
     fn supports_general_allocations(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use alloc::collections::BTreeSet;
+
+    const KIB: u64 = 1024;
+
+    fn allocate(
+        a: &mut FreeListAllocator,
+        size: u64,
+        alignment: u64,
+        ty: AllocationType,
+        granularity: u64,
+    ) -> Result<(u64, core::num::NonZeroU64)> {
+        a.allocate(
+            size,
+            alignment,
+            ty,
+            granularity,
+            "free list test",
+            #[cfg(feature = "std")]
+            Arc::new(Backtrace::disabled()),
+        )
+    }
+
+    /// Exhaustive best fit: the smallest free chunk that can hold the request,
+    /// lowest chunk ID among equal sizes. Returns the allocation offset.
+    fn reference(
+        a: &FreeListAllocator,
+        size: u64,
+        alignment: u64,
+        ty: AllocationType,
+        granularity: u64,
+    ) -> Option<u64> {
+        if size > a.size - a.allocated {
+            return None;
+        }
+        let mut best: Option<(u64, u64, u64)> = None;
+        for chunk in a.chunks.values() {
+            if chunk.allocation_type != AllocationType::Free || chunk.size < size {
+                continue;
+            }
+            let mut offset = align_up(chunk.offset, alignment);
+            if let Some(prev) = chunk.prev.map(|id| &a.chunks[&id]) {
+                if is_on_same_page(prev.offset, prev.size, offset, granularity)
+                    && has_granularity_conflict(prev.allocation_type, ty)
+                {
+                    offset = align_up(offset, granularity);
+                }
+            }
+            if offset - chunk.offset + size > chunk.size {
+                continue;
+            }
+            if let Some(next) = chunk.next.map(|id| &a.chunks[&id]) {
+                if is_on_same_page(offset, size, next.offset, granularity)
+                    && has_granularity_conflict(ty, next.allocation_type)
+                {
+                    continue;
+                }
+            }
+            let key = (chunk.size, chunk.chunk_id.get(), offset);
+            if best.map_or(true, |b| (key.0, key.1) < (b.0, b.1)) {
+                best = Some(key);
+            }
+        }
+        best.map(|b| b.2)
+    }
+
+    /// The free index lists exactly the free chunks under their current keys,
+    /// and the chunks tile the block in address order without adjacent free chunks.
+    fn check(a: &FreeListAllocator) {
+        let free: BTreeSet<_> = a
+            .chunks
+            .values()
+            .filter(|c| c.allocation_type == AllocationType::Free)
+            .map(|c| (c.size, c.chunk_id))
+            .collect();
+        assert_eq!(free, a.free_chunks);
+        let mut id = a
+            .chunks
+            .values()
+            .find(|c| c.prev.is_none())
+            .map(|c| c.chunk_id);
+        let (mut offset, mut allocated, mut previous_free) = (0, 0, false);
+        while let Some(chunk) = id.map(|id| &a.chunks[&id]) {
+            assert_eq!(chunk.offset, offset);
+            let is_free = chunk.allocation_type == AllocationType::Free;
+            assert!(
+                !(is_free && previous_free),
+                "adjacent free chunks must be merged"
+            );
+            if !is_free {
+                allocated += chunk.size;
+            }
+            previous_free = is_free;
+            offset += chunk.size;
+            id = chunk.next;
+        }
+        assert_eq!(offset, a.size);
+        assert_eq!(allocated, a.allocated);
+    }
+
+    #[test]
+    fn equal_sized_holes_are_reused_lowest_chunk_id_first() {
+        let mut a = FreeListAllocator::new(64 * KIB);
+        let chunks: Vec<_> = (0..16)
+            .map(|_| allocate(&mut a, 4 * KIB, 1, AllocationType::Linear, 1).unwrap())
+            .collect();
+        for &(_, id) in chunks.iter().skip(1).step_by(2) {
+            a.free(Some(id)).unwrap();
+        }
+        check(&a);
+        // Each allocation must take the equal-sized hole with the lowest chunk ID.
+        for _ in 0..8 {
+            let expected = a
+                .chunks
+                .values()
+                .filter(|c| c.allocation_type == AllocationType::Free && c.size == 4 * KIB)
+                .min_by_key(|c| c.chunk_id.get())
+                .map(|c| c.offset);
+            let (offset, _) = allocate(&mut a, 4 * KIB, 1, AllocationType::Linear, 1).unwrap();
+            assert_eq!(Some(offset), expected);
+        }
+        check(&a);
+    }
+
+    #[test]
+    fn indexed_best_fit_matches_exhaustive_search_under_churn() {
+        let mut a = FreeListAllocator::new(64 * 1024 * KIB);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut live = Vec::new();
+        for _ in 0..8_000 {
+            if live.is_empty() || next() % 100 < 55 {
+                let size = 1 + next() % (1 << (6 + next() % 14));
+                let alignment = 1 << (next() % 13);
+                let granularity = [1, 1024, 64 * KIB][(next() % 3) as usize];
+                let ty = if next() % 4 == 0 {
+                    AllocationType::NonLinear
+                } else {
+                    AllocationType::Linear
+                };
+                let expected = reference(&a, size, alignment, ty, granularity);
+                match allocate(&mut a, size, alignment, ty, granularity) {
+                    Ok((offset, id)) => {
+                        assert_eq!(Some(offset), expected);
+                        live.push(id);
+                    }
+                    Err(AllocationError::OutOfMemory) => assert_eq!(expected, None),
+                    Err(error) => panic!("{error}"),
+                }
+            } else {
+                let index = (next() as usize) % live.len();
+                a.free(Some(live.swap_remove(index))).unwrap();
+            }
+            check(&a);
+        }
+        for id in live {
+            a.free(Some(id)).unwrap();
+        }
+        check(&a);
+        assert_eq!(a.free_chunks.len(), 1);
     }
 }
