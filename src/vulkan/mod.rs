@@ -16,7 +16,7 @@ pub use visualizer::AllocatorVisualizer;
 use crate::{
     allocator::{
         AllocationType, AllocatorReport, DedicatedBlockAllocator, FreeListAllocator,
-        MemoryBlockReport, SubAllocator,
+        MemoryBlockReport, SharedBlockIndex, SubAllocator,
     },
     AllocationError, AllocationSizes, AllocatorDebugSettings, MemoryLocation, Result,
 };
@@ -453,7 +453,7 @@ pub(crate) struct MemoryType {
     pub(crate) memory_type_index: usize,
     pub(crate) heap_index: usize,
     pub(crate) mappable: bool,
-    pub(crate) active_general_blocks: usize,
+    pub(crate) general_blocks: SharedBlockIndex,
     pub(crate) buffer_device_address: bool,
 }
 
@@ -476,7 +476,7 @@ impl MemoryType {
             .memory_properties
             .contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
 
-        let memblock_size = allocation_sizes.get_memblock_size(is_host, self.active_general_blocks);
+        let memblock_size = allocation_sizes.get_memblock_size(is_host, self.general_blocks.len());
 
         let size = desc.requirements.size;
         let alignment = desc.requirements.alignment;
@@ -543,9 +543,8 @@ impl MemoryType {
             });
         }
 
-        let mut empty_block_index = None;
-        for (mem_block_i, mem_block) in self.memory_blocks.iter_mut().enumerate().rev() {
-            if let Some(mem_block) = mem_block {
+        for mem_block_i in self.general_blocks.search_order() {
+            if let Some(mem_block) = &mut self.memory_blocks[mem_block_i] {
                 let allocation = mem_block.sub_allocator.allocate(
                     size,
                     alignment,
@@ -583,8 +582,10 @@ impl MemoryType {
                         _ => return Err(err),              // Unhandled error, return.
                     },
                 }
-            } else if empty_block_index.is_none() {
-                empty_block_index = Some(mem_block_i);
+            } else {
+                return Err(AllocationError::Internal(
+                    "Indexed shared memory block is missing".into(),
+                ));
             }
         }
 
@@ -598,6 +599,8 @@ impl MemoryType {
             false,
         )?;
 
+        // The highest vacant slot, as the former reverse scan of every slot found.
+        let empty_block_index = self.memory_blocks.iter().rposition(Option::is_none);
         let new_block_index = if let Some(block_index) = empty_block_index {
             self.memory_blocks[block_index] = Some(new_memory_block);
             block_index
@@ -606,7 +609,7 @@ impl MemoryType {
             self.memory_blocks.len() - 1
         };
 
-        self.active_general_blocks += 1;
+        self.general_blocks.insert(new_block_index);
 
         let mem_block = self.memory_blocks[new_block_index]
             .as_mut()
@@ -669,14 +672,14 @@ impl MemoryType {
         // there's always at least one block/allocator readily available).
         let is_dedicated_or_not_last_general_block =
             !mem_block.sub_allocator.supports_general_allocations()
-                || self.active_general_blocks > 1;
+                || self.general_blocks.len() > 1;
         if mem_block.sub_allocator.is_empty() && is_dedicated_or_not_last_general_block {
             let block = self.memory_blocks[block_idx]
                 .take()
                 .ok_or_else(|| AllocationError::Internal("Memory block must be Some.".into()))?;
 
             if block.sub_allocator.supports_general_allocations() {
-                self.active_general_blocks -= 1;
+                self.general_blocks.remove(block_idx);
             }
 
             block.destroy(device);
@@ -751,7 +754,7 @@ impl Allocator {
                 mappable: mem_type
                     .property_flags
                     .contains(vk::MemoryPropertyFlags::HOST_VISIBLE),
-                active_general_blocks: 0,
+                general_blocks: SharedBlockIndex::default(),
                 buffer_device_address: desc.buffer_device_address,
             })
             .collect::<Vec<_>>();
@@ -1002,3 +1005,6 @@ impl Drop for Allocator {
         }
     }
 }
+
+#[cfg(all(test, feature = "std"))]
+mod shared_block_tests;
