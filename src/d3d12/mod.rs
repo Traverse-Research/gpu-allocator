@@ -9,7 +9,7 @@ use core::{
 #[cfg(feature = "std")]
 use std::backtrace::Backtrace;
 
-use log::{debug, warn, Level};
+use log::{debug, error, warn, Level};
 use windows::Win32::{
     Foundation::E_OUTOFMEMORY,
     Graphics::{
@@ -779,9 +779,59 @@ impl Allocator {
         }
     }
 
+    /// Reject combinations the installed device cannot create, before any memory is reserved.
+    fn validate_resource_create_desc(&self, desc: &ResourceCreateDesc<'_>) -> Result<()> {
+        let barrier_layout = matches!(
+            desc.initial_state_or_layout,
+            ResourceStateOrBarrierLayout::BarrierLayout(_)
+        );
+        let castable = !desc.castable_formats.is_empty();
+        if !barrier_layout && castable {
+            return Err(AllocationError::CastableFormatsRequiresEnhancedBarriers);
+        }
+        if barrier_layout && castable && !matches!(self.device, ID3D12DeviceVersion::Device12(_)) {
+            return Err(AllocationError::CastableFormatsRequiresAtLeastDevice12);
+        }
+        if barrier_layout
+            && !matches!(
+                self.device,
+                ID3D12DeviceVersion::Device10(_) | ID3D12DeviceVersion::Device12(_)
+            )
+        {
+            return Err(AllocationError::BarrierLayoutNeedsDevice10);
+        }
+        Ok(())
+    }
+
+    fn creation_failure(&self, call: &str, failure: &windows::core::Error) -> AllocationError {
+        if failure.code() == DXGI_ERROR_DEVICE_REMOVED {
+            AllocationError::Internal(format!(
+                "ID3D12Device::{call} DEVICE_REMOVED: {:?}",
+                unsafe { self.device.GetDeviceRemovedReason() }
+            ))
+        } else {
+            AllocationError::Internal(format!("ID3D12Device::{call} failed: {failure}"))
+        }
+    }
+
+    /// Drop any partially returned resource before releasing its heap.
+    /// A failed release is logged and does not replace `error`.
+    fn abandon_placed_allocation(
+        &mut self,
+        allocation: Allocation,
+        error: AllocationError,
+    ) -> Result<Resource> {
+        if let Err(free_error) = self.free(allocation) {
+            error!("Failed to release the allocation of a failed resource: {free_error}");
+        }
+        Err(error)
+    }
+
     /// Create a resource according to the provided parameters.
     /// Created resources should be freed at the end of their lifetime by calling [`Self::free_resource()`].
     pub fn create_resource(&mut self, desc: &ResourceCreateDesc<'_>) -> Result<Resource> {
+        self.validate_resource_create_desc(desc)?;
+
         match desc.resource_type {
             ResourceType::Committed {
                 heap_properties,
@@ -792,13 +842,8 @@ impl Allocator {
                 let clear_value: Option<*const D3D12_CLEAR_VALUE> =
                     desc.clear_value.map(|v| -> *const _ { v });
 
-                if let Err(e) = unsafe {
+                if let Err(error) = unsafe {
                     match (&self.device, desc.initial_state_or_layout) {
-                        (_, ResourceStateOrBarrierLayout::ResourceState(_))
-                            if !desc.castable_formats.is_empty() =>
-                        {
-                            return Err(AllocationError::CastableFormatsRequiresEnhancedBarriers)
-                        }
                         (
                             ID3D12DeviceVersion::Device12(device),
                             ResourceStateOrBarrierLayout::BarrierLayout(initial_layout),
@@ -814,11 +859,6 @@ impl Allocator {
                                 Some(desc.castable_formats),
                                 &mut result,
                             )
-                        }
-                        (_, ResourceStateOrBarrierLayout::BarrierLayout(_))
-                            if !desc.castable_formats.is_empty() =>
-                        {
-                            return Err(AllocationError::CastableFormatsRequiresAtLeastDevice12)
                         }
                         (
                             ID3D12DeviceVersion::Device10(device),
@@ -838,7 +878,7 @@ impl Allocator {
                             )
                         }
                         (_, ResourceStateOrBarrierLayout::BarrierLayout(_)) => {
-                            return Err(AllocationError::BarrierLayoutNeedsDevice10)
+                            return Err(AllocationError::BarrierLayoutNeedsDevice10);
                         }
                         (device, ResourceStateOrBarrierLayout::ResourceState(initial_state)) => {
                             device.CreateCommittedResource(
@@ -852,18 +892,16 @@ impl Allocator {
                         }
                     }
                 } {
-                    if e.code() == DXGI_ERROR_DEVICE_REMOVED {
-                        return Err(AllocationError::Internal(format!(
-                            "ID3D12Device::CreateCommittedResource DEVICE_REMOVED: {:?}",
-                            unsafe { self.device.GetDeviceRemovedReason() }
-                        )));
-                    }
-                    return Err(AllocationError::Internal(format!(
-                        "ID3D12Device::CreateCommittedResource failed: {e}"
-                    )));
+                    // Release a partially returned interface before reporting the native error.
+                    drop(result);
+                    return Err(self.creation_failure("CreateCommittedResource", &error));
                 }
 
-                let resource = result.expect("Allocation succeeded but no resource was returned?");
+                let resource = result.ok_or_else(|| {
+                    AllocationError::Internal(
+                        "CreateCommittedResource succeeded without returning a resource".into(),
+                    )
+                })?;
 
                 let allocation_info = Self::resource_allocation_info(&self.device, desc);
 
@@ -909,76 +947,72 @@ impl Allocator {
 
                 let allocation = self.allocate(&allocation_desc)?;
 
-                let mut result: Option<ID3D12Resource> = None;
-                if let Err(e) = unsafe {
-                    match (&self.device, desc.initial_state_or_layout) {
-                        (_, ResourceStateOrBarrierLayout::ResourceState(_))
-                            if !desc.castable_formats.is_empty() =>
-                        {
-                            return Err(AllocationError::CastableFormatsRequiresEnhancedBarriers)
-                        }
-                        (
-                            ID3D12DeviceVersion::Device12(device),
-                            ResourceStateOrBarrierLayout::BarrierLayout(initial_layout),
-                        ) => {
-                            let resource_desc1 = Self::d3d12_resource_desc_1(desc.resource_desc);
-                            device.CreatePlacedResource2(
-                                allocation.heap(),
-                                allocation.offset(),
-                                &resource_desc1,
-                                initial_layout,
-                                None,
-                                Some(desc.castable_formats),
-                                &mut result,
-                            )
-                        }
-                        (_, ResourceStateOrBarrierLayout::BarrierLayout(_))
-                            if !desc.castable_formats.is_empty() =>
-                        {
-                            return Err(AllocationError::CastableFormatsRequiresAtLeastDevice12)
-                        }
-                        (
-                            ID3D12DeviceVersion::Device10(device),
-                            ResourceStateOrBarrierLayout::BarrierLayout(initial_layout),
-                        ) => {
-                            let resource_desc1 = Self::d3d12_resource_desc_1(desc.resource_desc);
-                            device.CreatePlacedResource2(
-                                allocation.heap(),
-                                allocation.offset(),
-                                &resource_desc1,
-                                initial_layout,
-                                None,
-                                None,
-                                &mut result,
-                            )
-                        }
-                        (_, ResourceStateOrBarrierLayout::BarrierLayout(_)) => {
-                            return Err(AllocationError::BarrierLayoutNeedsDevice10)
-                        }
-                        (device, ResourceStateOrBarrierLayout::ResourceState(initial_state)) => {
-                            device.CreatePlacedResource(
+                // The resource stays in this closure. Returning drops it before the heap is released.
+                let created = (|| {
+                    let mut result: Option<ID3D12Resource> = None;
+                    if let Err(error) = unsafe {
+                        match (&self.device, desc.initial_state_or_layout) {
+                            (
+                                ID3D12DeviceVersion::Device12(device),
+                                ResourceStateOrBarrierLayout::BarrierLayout(initial_layout),
+                            ) => {
+                                let resource_desc1 =
+                                    Self::d3d12_resource_desc_1(desc.resource_desc);
+                                device.CreatePlacedResource2(
+                                    allocation.heap(),
+                                    allocation.offset(),
+                                    &resource_desc1,
+                                    initial_layout,
+                                    None,
+                                    Some(desc.castable_formats),
+                                    &mut result,
+                                )
+                            }
+                            (
+                                ID3D12DeviceVersion::Device10(device),
+                                ResourceStateOrBarrierLayout::BarrierLayout(initial_layout),
+                            ) => {
+                                let resource_desc1 =
+                                    Self::d3d12_resource_desc_1(desc.resource_desc);
+                                device.CreatePlacedResource2(
+                                    allocation.heap(),
+                                    allocation.offset(),
+                                    &resource_desc1,
+                                    initial_layout,
+                                    None,
+                                    None,
+                                    &mut result,
+                                )
+                            }
+                            (_, ResourceStateOrBarrierLayout::BarrierLayout(_)) => {
+                                return Err(AllocationError::BarrierLayoutNeedsDevice10);
+                            }
+                            (
+                                device,
+                                ResourceStateOrBarrierLayout::ResourceState(initial_state),
+                            ) => device.CreatePlacedResource(
                                 allocation.heap(),
                                 allocation.offset(),
                                 desc.resource_desc,
                                 initial_state,
                                 None,
                                 &mut result,
-                            )
+                            ),
                         }
+                    } {
+                        return Err(self.creation_failure("CreatePlacedResource", &error));
                     }
-                } {
-                    if e.code() == DXGI_ERROR_DEVICE_REMOVED {
-                        return Err(AllocationError::Internal(format!(
-                            "ID3D12Device::CreatePlacedResource DEVICE_REMOVED: {:?}",
-                            unsafe { self.device.GetDeviceRemovedReason() }
-                        )));
-                    }
-                    return Err(AllocationError::Internal(format!(
-                        "ID3D12Device::CreatePlacedResource failed: {e}"
-                    )));
-                }
 
-                let resource = result.expect("Allocation succeeded but no resource was returned?");
+                    result.ok_or_else(|| {
+                        AllocationError::Internal(
+                            "CreatePlacedResource succeeded without returning a resource".into(),
+                        )
+                    })
+                })();
+                let resource = match created {
+                    Ok(resource) => resource,
+                    Err(error) => return self.abandon_placed_allocation(allocation, error),
+                };
                 let size = allocation.size();
                 Ok(Resource {
                     name: desc.name.into(),
