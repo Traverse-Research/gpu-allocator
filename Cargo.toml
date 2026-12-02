@@ -68,6 +68,7 @@ version = ">=0.58, <=0.62"
 features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
 ]
 
