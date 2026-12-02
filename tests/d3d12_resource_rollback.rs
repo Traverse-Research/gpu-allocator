@@ -4,7 +4,11 @@
 
 #![cfg(all(windows, feature = "d3d12"))]
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+
+// D3D12CreateDevice may return the same device for the same adapter.
+// Keep intentional validation errors out of other tests' debug queues.
+static WARP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use gpu_allocator::d3d12::{
     Allocator, AllocatorCreateDesc, ID3D12DeviceVersion, ResourceCategory, ResourceCreateDesc,
@@ -163,6 +167,7 @@ fn debug_errors(device: &ID3D12Device) -> Vec<String> {
 
 #[test]
 fn unsupported_options_do_not_reserve_memory() {
+    let _guard = WARP_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let mut allocator = allocator();
     let native = buffer(64 * 1024);
     let mut desc = placed(&native, ResourceCategory::Buffer, "invalid options");
@@ -186,6 +191,7 @@ fn unsupported_options_do_not_reserve_memory() {
 
 #[test]
 fn placed_native_rejection_releases_the_reservation() {
+    let _guard = WARP_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let mut allocator = allocator();
     let native = row_major_texture();
     let desc = placed(&native, ResourceCategory::OtherTexture, "row-major texture");
@@ -207,6 +213,7 @@ fn placed_native_rejection_releases_the_reservation() {
 
 #[test]
 fn placed_and_committed_success_transfer_ownership() {
+    let _guard = WARP_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     // 8 MiB is above the 4 MiB block size, so the placed buffer gets a dedicated heap.
     // free_resource must release that heap. The debug layer reports it if the resource is still live.
     let mut allocator = Allocator::new(&AllocatorCreateDesc {
