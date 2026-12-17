@@ -171,6 +171,8 @@ pub enum ResourceType<'a> {
     ///
     /// [`CommittedResource`]: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createcommittedresource
     Committed {
+        /// Ignored for [`MemoryLocation::GpuPreferMappable`], which picks the GPU upload heap
+        /// or, when that is missing or full, the default heap.
         heap_properties: &'a D3D12_HEAP_PROPERTIES,
         heap_flags: D3D12_HEAP_FLAGS,
     },
@@ -231,6 +233,7 @@ pub struct Allocation {
     size: u64,
     memory_block_index: usize,
     memory_type_index: usize,
+    memory_location: MemoryLocation,
     heap: ID3D12Heap,
 
     name: Option<Box<str>>,
@@ -239,6 +242,13 @@ pub struct Allocation {
 impl Allocation {
     pub fn chunk_id(&self) -> Option<core::num::NonZeroU64> {
         self.chunk_id
+    }
+
+    /// Returns the location this allocation ended up in. This differs from the requested
+    /// location when a [`MemoryLocation::GpuPreferMappable`] allocation fell back to
+    /// [`MemoryLocation::GpuOnly`].
+    pub fn memory_location(&self) -> MemoryLocation {
+        self.memory_location
     }
 
     /// Returns the [`ID3D12Heap`] object that is backing this allocation.
@@ -398,6 +408,7 @@ impl MemoryType {
                 offset,
                 memory_block_index: block_index,
                 memory_type_index: self.memory_type_index,
+                memory_location: self.memory_location,
                 heap: mem_block.heap.clone(),
                 name: Some(desc.name.into()),
             });
@@ -424,6 +435,7 @@ impl MemoryType {
                             size,
                             memory_block_index: mem_block_i,
                             memory_type_index: self.memory_type_index,
+                            memory_location: self.memory_location,
                             heap: mem_block.heap.clone(),
                             name: Some(desc.name.into()),
                         });
@@ -479,6 +491,7 @@ impl MemoryType {
             size,
             memory_block_index: new_block_index,
             memory_type_index: self.memory_type_index,
+            memory_location: self.memory_location,
             heap: mem_block.heap.clone(),
             name: Some(desc.name.into()),
         })
@@ -547,7 +560,20 @@ impl Allocator {
 
         let is_heap_tier1 = options.ResourceHeapTier == D3D12_RESOURCE_HEAP_TIER_1;
 
-        let heap_types = [
+        // GPU upload heaps are CPU-visible VRAM on UMA and (resizable) BAR. Runtimes that predate
+        // them fail the query, which leaves them unsupported.
+        // https://microsoft.github.io/DirectX-Specs/d3d/D3D12GPUUploadHeaps.html#how-to-find-if-gpu-upload-heaps-are-supported-as-a-developer
+        let mut options16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        let gpu_upload_heap_supported = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                <*mut D3D12_FEATURE_DATA_D3D12_OPTIONS16>::cast(&mut options16),
+                size_of_val(&options16) as u32,
+            )
+        }
+        .is_ok_and(|()| options16.GPUUploadHeapSupported.as_bool());
+
+        let mut heap_types = vec![
             (
                 MemoryLocation::GpuOnly,
                 D3D12_HEAP_PROPERTIES {
@@ -574,6 +600,15 @@ impl Allocator {
                 },
             ),
         ];
+        if gpu_upload_heap_supported {
+            heap_types.push((
+                MemoryLocation::GpuPreferMappable,
+                D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                    ..Default::default()
+                },
+            ));
+        }
 
         let heap_types = if is_heap_tier1 {
             heap_types
@@ -658,28 +693,32 @@ impl Allocator {
             return Err(AllocationError::InvalidAllocationCreateDesc);
         }
 
-        // Find memory type
-        let memory_type = self
-            .memory_types
-            .iter_mut()
-            .find(|memory_type| {
-                let is_location_compatible = desc.location == MemoryLocation::Unknown
-                    || desc.location == memory_type.memory_location;
+        // A GPU upload heap that is missing or full falls back to the default heap, like VMA's
+        // `VMA_ALLOCATION_CREATE_HOST_ACCESS_ALLOW_TRANSFER_INSTEAD_BIT`.
+        let locations: &[MemoryLocation] = if desc.location == MemoryLocation::GpuPreferMappable {
+            &[MemoryLocation::GpuPreferMappable, MemoryLocation::GpuOnly]
+        } else {
+            &[desc.location]
+        };
 
-                let is_category_compatible = memory_type.heap_category == HeapCategory::All
-                    || memory_type.heap_category == desc.resource_category.into();
+        let mut result = Err(AllocationError::NoCompatibleMemoryTypeFound);
+        for &location in locations {
+            let Some(memory_type) = self.find_memory_type(location, desc.resource_category) else {
+                continue;
+            };
 
-                is_location_compatible && is_category_compatible
-            })
-            .ok_or(AllocationError::NoCompatibleMemoryTypeFound)?;
-
-        memory_type.allocate(
-            &self.device,
-            desc,
-            #[cfg(feature = "std")]
-            backtrace,
-            &self.allocation_sizes,
-        )
+            result = self.memory_types[memory_type].allocate(
+                &self.device,
+                desc,
+                #[cfg(feature = "std")]
+                backtrace.clone(),
+                &self.allocation_sizes,
+            );
+            if result.is_ok() {
+                break;
+            }
+        }
+        result
     }
 
     pub fn free(&mut self, allocation: Allocation) -> Result<()> {
@@ -793,6 +832,111 @@ impl Allocator {
         }
     }
 
+    /// Index of the first memory type for `location` that can hold `resource_category`.
+    fn find_memory_type(
+        &self,
+        location: MemoryLocation,
+        resource_category: ResourceCategory,
+    ) -> Option<usize> {
+        self.memory_types.iter().position(|memory_type| {
+            let is_location_compatible =
+                location == MemoryLocation::Unknown || location == memory_type.memory_location;
+
+            let is_category_compatible = memory_type.heap_category == HeapCategory::All
+                || memory_type.heap_category == resource_category.into();
+
+            is_location_compatible && is_category_compatible
+        })
+    }
+
+    /// Creates a committed resource on a heap with `heap_properties`.
+    fn create_committed_resource(
+        &self,
+        desc: &ResourceCreateDesc<'_>,
+        heap_properties: &D3D12_HEAP_PROPERTIES,
+        heap_flags: D3D12_HEAP_FLAGS,
+    ) -> Result<ID3D12Resource> {
+        let mut result: Option<ID3D12Resource> = None;
+
+        let clear_value: Option<*const D3D12_CLEAR_VALUE> =
+            desc.clear_value.map(|v| -> *const _ { v });
+
+        if let Err(e) = unsafe {
+            match (&self.device, desc.initial_state_or_layout) {
+                (_, ResourceStateOrBarrierLayout::ResourceState(_))
+                    if !desc.castable_formats.is_empty() =>
+                {
+                    return Err(AllocationError::CastableFormatsRequiresEnhancedBarriers)
+                }
+                (
+                    ID3D12DeviceVersion::Device12(device),
+                    ResourceStateOrBarrierLayout::BarrierLayout(initial_layout),
+                ) => {
+                    let resource_desc1 = Self::d3d12_resource_desc_1(desc.resource_desc);
+                    device.CreateCommittedResource3(
+                        heap_properties,
+                        heap_flags,
+                        &resource_desc1,
+                        initial_layout,
+                        clear_value,
+                        None, // TODO
+                        Some(desc.castable_formats),
+                        &mut result,
+                    )
+                }
+                (_, ResourceStateOrBarrierLayout::BarrierLayout(_))
+                    if !desc.castable_formats.is_empty() =>
+                {
+                    return Err(AllocationError::CastableFormatsRequiresAtLeastDevice12)
+                }
+                (
+                    ID3D12DeviceVersion::Device10(device),
+                    ResourceStateOrBarrierLayout::BarrierLayout(initial_layout),
+                ) => {
+                    let resource_desc1 = Self::d3d12_resource_desc_1(desc.resource_desc);
+
+                    device.CreateCommittedResource3(
+                        heap_properties,
+                        heap_flags,
+                        &resource_desc1,
+                        initial_layout,
+                        clear_value,
+                        None, // TODO
+                        None,
+                        &mut result,
+                    )
+                }
+                (_, ResourceStateOrBarrierLayout::BarrierLayout(_)) => {
+                    return Err(AllocationError::BarrierLayoutNeedsDevice10)
+                }
+                (device, ResourceStateOrBarrierLayout::ResourceState(initial_state)) => device
+                    .CreateCommittedResource(
+                        heap_properties,
+                        heap_flags,
+                        desc.resource_desc,
+                        initial_state,
+                        clear_value,
+                        &mut result,
+                    ),
+            }
+        } {
+            if e.code() == DXGI_ERROR_DEVICE_REMOVED {
+                return Err(AllocationError::Internal(format!(
+                    "ID3D12Device::CreateCommittedResource DEVICE_REMOVED: {:?}",
+                    unsafe { self.device.GetDeviceRemovedReason() }
+                )));
+            }
+            if e.code() == E_OUTOFMEMORY {
+                return Err(AllocationError::OutOfMemory);
+            }
+            return Err(AllocationError::Internal(format!(
+                "ID3D12Device::CreateCommittedResource failed: {e}"
+            )));
+        }
+
+        Ok(result.expect("Allocation succeeded but no resource was returned?"))
+    }
+
     /// Create a resource according to the provided parameters.
     /// Created resources should be freed at the end of their lifetime by calling [`Self::free_resource()`].
     pub fn create_resource(&mut self, desc: &ResourceCreateDesc<'_>) -> Result<Resource> {
@@ -810,101 +954,42 @@ impl Allocator {
                 } else {
                     *heap_flags
                 };
-                let mut result: Option<ID3D12Resource> = None;
+                // A GPU upload heap that is missing or full falls back to the default heap, as in
+                // `allocate()`. The heap then comes from the memory type instead of the caller.
+                let prefer_mappable = desc.memory_location == MemoryLocation::GpuPreferMappable;
+                let requested = [desc.memory_location];
+                let locations: &[MemoryLocation] = if prefer_mappable {
+                    &[MemoryLocation::GpuPreferMappable, MemoryLocation::GpuOnly]
+                } else {
+                    &requested
+                };
 
-                let clear_value: Option<*const D3D12_CLEAR_VALUE> =
-                    desc.clear_value.map(|v| -> *const _ { v });
+                let mut result = Err(AllocationError::NoCompatibleMemoryTypeFound);
+                for &location in locations {
+                    let Some(memory_type_index) =
+                        self.find_memory_type(location, desc.resource_category)
+                    else {
+                        continue;
+                    };
+                    let memory_type = &self.memory_types[memory_type_index];
+                    let (memory_location, heap_properties) = if prefer_mappable {
+                        (memory_type.memory_location, memory_type.heap_properties)
+                    } else {
+                        (desc.memory_location, **heap_properties)
+                    };
 
-                if let Err(e) = unsafe {
-                    match (&self.device, desc.initial_state_or_layout) {
-                        (_, ResourceStateOrBarrierLayout::ResourceState(_))
-                            if !desc.castable_formats.is_empty() =>
-                        {
-                            return Err(AllocationError::CastableFormatsRequiresEnhancedBarriers)
-                        }
-                        (
-                            ID3D12DeviceVersion::Device12(device),
-                            ResourceStateOrBarrierLayout::BarrierLayout(initial_layout),
-                        ) => {
-                            let resource_desc1 = Self::d3d12_resource_desc_1(desc.resource_desc);
-                            device.CreateCommittedResource3(
-                                *heap_properties,
-                                heap_flags,
-                                &resource_desc1,
-                                initial_layout,
-                                clear_value,
-                                None, // TODO
-                                Some(desc.castable_formats),
-                                &mut result,
-                            )
-                        }
-                        (_, ResourceStateOrBarrierLayout::BarrierLayout(_))
-                            if !desc.castable_formats.is_empty() =>
-                        {
-                            return Err(AllocationError::CastableFormatsRequiresAtLeastDevice12)
-                        }
-                        (
-                            ID3D12DeviceVersion::Device10(device),
-                            ResourceStateOrBarrierLayout::BarrierLayout(initial_layout),
-                        ) => {
-                            let resource_desc1 = Self::d3d12_resource_desc_1(desc.resource_desc);
-
-                            device.CreateCommittedResource3(
-                                *heap_properties,
-                                heap_flags,
-                                &resource_desc1,
-                                initial_layout,
-                                clear_value,
-                                None, // TODO
-                                None,
-                                &mut result,
-                            )
-                        }
-                        (_, ResourceStateOrBarrierLayout::BarrierLayout(_)) => {
-                            return Err(AllocationError::BarrierLayoutNeedsDevice10)
-                        }
-                        (device, ResourceStateOrBarrierLayout::ResourceState(initial_state)) => {
-                            device.CreateCommittedResource(
-                                *heap_properties,
-                                heap_flags,
-                                desc.resource_desc,
-                                initial_state,
-                                clear_value,
-                                &mut result,
-                            )
-                        }
+                    result = self
+                        .create_committed_resource(desc, &heap_properties, heap_flags)
+                        .map(|resource| (resource, memory_type_index, memory_location));
+                    if !matches!(result, Err(AllocationError::OutOfMemory)) {
+                        break;
                     }
-                } {
-                    if e.code() == DXGI_ERROR_DEVICE_REMOVED {
-                        return Err(AllocationError::Internal(format!(
-                            "ID3D12Device::CreateCommittedResource DEVICE_REMOVED: {:?}",
-                            unsafe { self.device.GetDeviceRemovedReason() }
-                        )));
-                    }
-                    return Err(AllocationError::Internal(format!(
-                        "ID3D12Device::CreateCommittedResource failed: {e}"
-                    )));
                 }
-
-                let resource = result.expect("Allocation succeeded but no resource was returned?");
+                let (resource, memory_type_index, memory_location) = result?;
 
                 let allocation_info = Self::resource_allocation_info(&self.device, desc);
 
-                let memory_type = self
-                    .memory_types
-                    .iter_mut()
-                    .find(|memory_type| {
-                        let is_location_compatible = desc.memory_location
-                            == MemoryLocation::Unknown
-                            || desc.memory_location == memory_type.memory_location;
-
-                        let is_category_compatible = memory_type.heap_category == HeapCategory::All
-                            || memory_type.heap_category == desc.resource_category.into();
-
-                        is_location_compatible && is_category_compatible
-                    })
-                    .ok_or(AllocationError::NoCompatibleMemoryTypeFound)?;
-
+                let memory_type = &mut self.memory_types[memory_type_index];
                 memory_type.committed_allocations.num_allocations += 1;
                 memory_type.committed_allocations.total_size += allocation_info.SizeInBytes;
 
@@ -913,8 +998,8 @@ impl Allocator {
                     allocation: None,
                     resource: Some(resource),
                     size: allocation_info.SizeInBytes,
-                    memory_location: desc.memory_location,
-                    memory_type_index: Some(memory_type.memory_type_index),
+                    memory_location,
+                    memory_type_index: Some(memory_type_index),
                 })
             }
             ResourceType::Placed => {
@@ -1003,12 +1088,13 @@ impl Allocator {
 
                 let resource = result.expect("Allocation succeeded but no resource was returned?");
                 let size = allocation.size();
+                let memory_location = allocation.memory_location();
                 Ok(Resource {
                     name: desc.name.into(),
                     allocation: Some(allocation),
                     resource: Some(resource),
                     size,
-                    memory_location: desc.memory_location,
+                    memory_location,
                     memory_type_index: None,
                 })
             }
