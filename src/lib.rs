@@ -254,6 +254,19 @@ pub enum MemoryLocation {
     CpuToGpu,
     /// Memory useful for CPU readback of data
     GpuToCpu,
+    /// GPU memory that the CPU can write directly where the device offers it, i.e. on Unified
+    /// Memory Architectures and through (resizable) BAR. Otherwise the allocation falls back to
+    /// [`MemoryLocation::GpuOnly`], and the data has to be uploaded through a staging buffer.
+    ///
+    /// Check where the allocation ended up before writing to it: on Vulkan through
+    /// `Allocation::mapped_ptr()`, on D3D12 and Metal through `Allocation::memory_location()`.
+    ///
+    /// The memory is typically uncached and write-combined: write it sequentially and never read
+    /// it back on the CPU.
+    ///
+    /// This mirrors VMA's `VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT` combined with
+    /// `VMA_ALLOCATION_CREATE_HOST_ACCESS_ALLOW_TRANSFER_INSTEAD_BIT`.
+    GpuPreferMappable,
 }
 
 #[non_exhaustive]

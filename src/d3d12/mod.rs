@@ -231,6 +231,7 @@ pub struct Allocation {
     size: u64,
     memory_block_index: usize,
     memory_type_index: usize,
+    memory_location: MemoryLocation,
     heap: ID3D12Heap,
 
     name: Option<Box<str>>,
@@ -239,6 +240,13 @@ pub struct Allocation {
 impl Allocation {
     pub fn chunk_id(&self) -> Option<core::num::NonZeroU64> {
         self.chunk_id
+    }
+
+    /// Returns the location this allocation ended up in. This differs from the requested
+    /// location when a [`MemoryLocation::GpuPreferMappable`] allocation fell back to
+    /// [`MemoryLocation::GpuOnly`].
+    pub fn memory_location(&self) -> MemoryLocation {
+        self.memory_location
     }
 
     /// Returns the [`ID3D12Heap`] object that is backing this allocation.
@@ -398,6 +406,7 @@ impl MemoryType {
                 offset,
                 memory_block_index: block_index,
                 memory_type_index: self.memory_type_index,
+                memory_location: self.memory_location,
                 heap: mem_block.heap.clone(),
                 name: Some(desc.name.into()),
             });
@@ -424,6 +433,7 @@ impl MemoryType {
                             size,
                             memory_block_index: mem_block_i,
                             memory_type_index: self.memory_type_index,
+                            memory_location: self.memory_location,
                             heap: mem_block.heap.clone(),
                             name: Some(desc.name.into()),
                         });
@@ -479,6 +489,7 @@ impl MemoryType {
             size,
             memory_block_index: new_block_index,
             memory_type_index: self.memory_type_index,
+            memory_location: self.memory_location,
             heap: mem_block.heap.clone(),
             name: Some(desc.name.into()),
         })
@@ -547,7 +558,20 @@ impl Allocator {
 
         let is_heap_tier1 = options.ResourceHeapTier == D3D12_RESOURCE_HEAP_TIER_1;
 
-        let heap_types = [
+        // GPU upload heaps are CPU-visible VRAM on UMA and (resizable) BAR. Runtimes that predate
+        // them fail the query, which leaves them unsupported.
+        // https://microsoft.github.io/DirectX-Specs/d3d/D3D12GPUUploadHeaps.html#how-to-find-if-gpu-upload-heaps-are-supported-as-a-developer
+        let mut options16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        let gpu_upload_heap_supported = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                <*mut D3D12_FEATURE_DATA_D3D12_OPTIONS16>::cast(&mut options16),
+                size_of_val(&options16) as u32,
+            )
+        }
+        .is_ok_and(|()| options16.GPUUploadHeapSupported.as_bool());
+
+        let mut heap_types = vec![
             (
                 MemoryLocation::GpuOnly,
                 D3D12_HEAP_PROPERTIES {
@@ -574,6 +598,15 @@ impl Allocator {
                 },
             ),
         ];
+        if gpu_upload_heap_supported {
+            heap_types.push((
+                MemoryLocation::GpuPreferMappable,
+                D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                    ..Default::default()
+                },
+            ));
+        }
 
         let heap_types = if is_heap_tier1 {
             heap_types
@@ -658,28 +691,40 @@ impl Allocator {
             return Err(AllocationError::InvalidAllocationCreateDesc);
         }
 
-        // Find memory type
-        let memory_type = self
-            .memory_types
-            .iter_mut()
-            .find(|memory_type| {
-                let is_location_compatible = desc.location == MemoryLocation::Unknown
-                    || desc.location == memory_type.memory_location;
+        // A GPU upload heap that is missing or full falls back to the default heap, like VMA's
+        // `VMA_ALLOCATION_CREATE_HOST_ACCESS_ALLOW_TRANSFER_INSTEAD_BIT`.
+        let locations: &[MemoryLocation] = if desc.location == MemoryLocation::GpuPreferMappable {
+            &[MemoryLocation::GpuPreferMappable, MemoryLocation::GpuOnly]
+        } else {
+            &[desc.location]
+        };
+
+        let mut result = Err(AllocationError::NoCompatibleMemoryTypeFound);
+        for &location in locations {
+            let Some(memory_type) = self.memory_types.iter_mut().find(|memory_type| {
+                let is_location_compatible =
+                    location == MemoryLocation::Unknown || location == memory_type.memory_location;
 
                 let is_category_compatible = memory_type.heap_category == HeapCategory::All
                     || memory_type.heap_category == desc.resource_category.into();
 
                 is_location_compatible && is_category_compatible
-            })
-            .ok_or(AllocationError::NoCompatibleMemoryTypeFound)?;
+            }) else {
+                continue;
+            };
 
-        memory_type.allocate(
-            &self.device,
-            desc,
-            #[cfg(feature = "std")]
-            backtrace,
-            &self.allocation_sizes,
-        )
+            result = memory_type.allocate(
+                &self.device,
+                desc,
+                #[cfg(feature = "std")]
+                backtrace.clone(),
+                &self.allocation_sizes,
+            );
+            if result.is_ok() {
+                break;
+            }
+        }
+        result
     }
 
     pub fn free(&mut self, allocation: Allocation) -> Result<()> {
@@ -1003,12 +1048,13 @@ impl Allocator {
 
                 let resource = result.expect("Allocation succeeded but no resource was returned?");
                 let size = allocation.size();
+                let memory_location = allocation.memory_location();
                 Ok(Resource {
                     name: desc.name.into(),
                     allocation: Some(allocation),
                     resource: Some(resource),
                     size,
-                    memory_location: desc.memory_location,
+                    memory_location,
                     memory_type_index: None,
                 })
             }
