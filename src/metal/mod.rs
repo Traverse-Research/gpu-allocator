@@ -30,9 +30,11 @@ use crate::{
 fn memory_location_to_metal(location: MemoryLocation) -> MTLResourceOptions {
     match location {
         MemoryLocation::GpuOnly => MTLResourceOptions::StorageModePrivate,
-        MemoryLocation::CpuToGpu | MemoryLocation::GpuToCpu | MemoryLocation::Unknown => {
-            MTLResourceOptions::StorageModeShared
-        }
+        // Only used for size and alignment: falls back to a private heap without unified memory
+        MemoryLocation::GpuPreferMappable
+        | MemoryLocation::CpuToGpu
+        | MemoryLocation::GpuToCpu
+        | MemoryLocation::Unknown => MTLResourceOptions::StorageModeShared,
     }
 }
 
@@ -43,11 +45,19 @@ pub struct Allocation {
     size: u64,
     memory_block_index: usize,
     memory_type_index: usize,
+    memory_location: MemoryLocation,
     heap: Retained<ProtocolObject<dyn MTLHeap>>,
     name: Option<Box<str>>,
 }
 
 impl Allocation {
+    /// Returns the location this allocation ended up in. This differs from the requested
+    /// location when a [`MemoryLocation::GpuPreferMappable`] allocation fell back to
+    /// [`MemoryLocation::GpuOnly`].
+    pub fn memory_location(&self) -> MemoryLocation {
+        self.memory_location
+    }
+
     /// Returns the [`MTLHeap`] object that is backing this allocation.
     ///
     /// This heap object can be shared with multiple other allocations and shouldn't be allocated from
@@ -296,6 +306,7 @@ impl MemoryType {
                 offset,
                 memory_block_index: block_index,
                 memory_type_index: self.memory_type_index,
+                memory_location: self.memory_location,
                 heap: mem_block.heap.clone(),
                 name: Some(desc.name.into()),
             });
@@ -322,6 +333,7 @@ impl MemoryType {
                             size,
                             memory_block_index: mem_block_i,
                             memory_type_index: self.memory_type_index,
+                            memory_location: self.memory_location,
                             heap: mem_block.heap.clone(),
                             name: Some(desc.name.into()),
                         });
@@ -381,6 +393,7 @@ impl MemoryType {
             size,
             memory_block_index: new_block_index,
             memory_type_index: self.memory_type_index,
+            memory_location: self.memory_location,
             heap: mem_block.heap.clone(),
             name: Some(desc.name.into()),
         })
@@ -423,7 +436,7 @@ impl MemoryType {
 
 impl Allocator {
     pub fn new(desc: &AllocatorCreateDesc) -> Result<Self> {
-        let heap_types = [
+        let mut heap_types = vec![
             (MemoryLocation::GpuOnly, {
                 let heap_desc = MTLHeapDescriptor::new();
                 heap_desc.setCpuCacheMode(MTLCPUCacheMode::DefaultCache);
@@ -446,6 +459,17 @@ impl Allocator {
                 heap_desc
             }),
         ];
+        // Shared memory is the GPU's own memory on Apple silicon, but system memory for a discrete
+        // GPU in an Intel Mac
+        if desc.device.hasUnifiedMemory() {
+            heap_types.push((MemoryLocation::GpuPreferMappable, {
+                let heap_desc = MTLHeapDescriptor::new();
+                heap_desc.setCpuCacheMode(MTLCPUCacheMode::WriteCombined);
+                heap_desc.setStorageMode(MTLStorageMode::Shared);
+                heap_desc.setType(MTLHeapType::Placement);
+                heap_desc
+            }));
+        }
 
         let global_residency_set = if desc.create_residency_set {
             let rs_desc = objc2_metal::MTLResidencySetDescriptor::new();
@@ -512,24 +536,34 @@ impl Allocator {
             return Err(AllocationError::InvalidAllocationCreateDesc);
         }
 
-        // Find memory type
-        let memory_type = self
-            .memory_types
-            .iter_mut()
-            .find(|memory_type| {
-                // Is location compatible
-                desc.location == MemoryLocation::Unknown
-                    || desc.location == memory_type.memory_location
-            })
-            .ok_or(AllocationError::NoCompatibleMemoryTypeFound)?;
+        // A missing or full unified-memory heap falls back to a private heap, like VMA's
+        // `VMA_ALLOCATION_CREATE_HOST_ACCESS_ALLOW_TRANSFER_INSTEAD_BIT`.
+        let locations: &[MemoryLocation] = if desc.location == MemoryLocation::GpuPreferMappable {
+            &[MemoryLocation::GpuPreferMappable, MemoryLocation::GpuOnly]
+        } else {
+            &[desc.location]
+        };
 
-        memory_type.allocate(
-            &self.device,
-            desc,
-            #[cfg(feature = "std")]
-            backtrace,
-            &self.allocation_sizes,
-        )
+        let mut result = Err(AllocationError::NoCompatibleMemoryTypeFound);
+        for &location in locations {
+            let Some(memory_type) = self.memory_types.iter_mut().find(|memory_type| {
+                location == MemoryLocation::Unknown || location == memory_type.memory_location
+            }) else {
+                continue;
+            };
+
+            result = memory_type.allocate(
+                &self.device,
+                desc,
+                #[cfg(feature = "std")]
+                backtrace.clone(),
+                &self.allocation_sizes,
+            );
+            if result.is_ok() {
+                break;
+            }
+        }
+        result
     }
 
     pub fn free(&mut self, allocation: &Allocation) -> Result<()> {
