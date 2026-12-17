@@ -1,7 +1,7 @@
 #[cfg(feature = "std")]
 use alloc::sync::Arc;
 use alloc::{borrow::ToOwned, boxed::Box, string::ToString, vec::Vec};
-use core::{fmt, marker::PhantomData};
+use core::{fmt, marker::PhantomData, mem::MaybeUninit};
 #[cfg(feature = "std")]
 use std::backtrace::Backtrace;
 
@@ -253,7 +253,13 @@ impl Allocation {
 
     /// Returns a valid mapped slice if the memory is host visible, otherwise it will return None.
     /// The slice already references the exact memory region of the allocation, so no offset needs to be applied.
-    pub fn mapped_slice(&self) -> Option<&[u8]> {
+    ///
+    /// # Safety
+    /// All [`Self::size()`] bytes must be initialized, by the CPU or by GPU writes that were made
+    /// visible to the host, and the GPU must not write to this memory while the slice is alive.
+    /// Freshly allocated memory is uninitialized, and so are the padding bytes of any structure
+    /// that was copied in: use [`Self::mapped_uninit_slice_mut()`] to write those instead.
+    pub unsafe fn mapped_slice(&self) -> Option<&[u8]> {
         self.mapped_ptr().map(|ptr| unsafe {
             core::slice::from_raw_parts(ptr.cast().as_ptr(), self.size as usize)
         })
@@ -261,7 +267,27 @@ impl Allocation {
 
     /// Returns a valid mapped mutable slice if the memory is host visible, otherwise it will return None.
     /// The slice already references the exact memory region of the allocation, so no offset needs to be applied.
-    pub fn mapped_slice_mut(&mut self) -> Option<&mut [u8]> {
+    ///
+    /// # Safety
+    /// The same as for [`Self::mapped_slice()`], and the GPU must not access this memory at all
+    /// while the slice is alive.
+    pub unsafe fn mapped_slice_mut(&mut self) -> Option<&mut [u8]> {
+        self.mapped_ptr().map(|ptr| unsafe {
+            core::slice::from_raw_parts_mut(ptr.cast().as_ptr(), self.size as usize)
+        })
+    }
+
+    /// Returns the mapped memory as possibly-uninitialized bytes if the memory is host visible,
+    /// otherwise it will return None. The slice already references the exact memory region of the
+    /// allocation, so no offset needs to be applied.
+    ///
+    /// This is the way to fill freshly allocated memory, e.g. with `<[MaybeUninit<u8>]>::write_copy_of_slice()`
+    /// (Rust 1.93) or [`core::ptr::copy_nonoverlapping()`]. Host-visible device memory is
+    /// often uncached and write-combined: write it sequentially and don't read it back.
+    ///
+    /// The GPU must not access this memory while the slice is alive; synchronizing that is up to
+    /// the caller, as it is for every other write through [`Self::mapped_ptr()`].
+    pub fn mapped_uninit_slice_mut(&mut self) -> Option<&mut [MaybeUninit<u8>]> {
         self.mapped_ptr().map(|ptr| unsafe {
             core::slice::from_raw_parts_mut(ptr.cast().as_ptr(), self.size as usize)
         })
