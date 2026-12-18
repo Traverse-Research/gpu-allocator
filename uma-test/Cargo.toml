@@ -1,0 +1,19 @@
+[package]
+name = "uma-test"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+ash = { version = "0.38", features = ["loaded"] }
+gpu-allocator = { path = "..", default-features = false, features = ["std", "vulkan"] }
+
+[workspace]
+
+[target.'cfg(windows)'.dependencies]
+gpu-allocator = { path = "..", default-features = false, features = ["std", "vulkan", "d3d12"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+gpu-allocator = { path = "..", default-features = false, features = ["std", "metal"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLBuffer", "MTLDevice", "MTLHeap", "MTLResource", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLBlitCommandEncoder"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }

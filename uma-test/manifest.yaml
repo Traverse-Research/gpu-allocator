@@ -1,0 +1,5 @@
+ios:
+  info:
+    CFBundleIdentifier: nl.traverse-research.uma-test
+    CFBundleDisplayName: uma-test
+    MinimumOSVersion: "16.0"
