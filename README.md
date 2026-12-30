@@ -54,6 +54,7 @@ let allocation = allocator
         requirements,
         location: MemoryLocation::CpuToGpu,
         linear: true, // Buffers are always linear
+        image_usage: vk::ImageUsageFlags::empty(), // Not an image
         allocation_scheme: AllocationScheme::GpuAllocatorManaged,
     }).unwrap();
 

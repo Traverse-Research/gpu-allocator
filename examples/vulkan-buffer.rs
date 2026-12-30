@@ -108,6 +108,7 @@ fn main() {
                 requirements,
                 location,
                 linear: true,
+                image_usage: vk::ImageUsageFlags::empty(),
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
                 name: "Test allocation (Gpu Only)",
             })
@@ -141,6 +142,7 @@ fn main() {
                 requirements,
                 location,
                 linear: true,
+                image_usage: vk::ImageUsageFlags::empty(),
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
                 name: "Test allocation (Cpu to Gpu)",
             })
@@ -174,6 +176,7 @@ fn main() {
                 requirements,
                 location,
                 linear: true,
+                image_usage: vk::ImageUsageFlags::empty(),
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
                 name: "Test allocation (Gpu to Cpu)",
             })

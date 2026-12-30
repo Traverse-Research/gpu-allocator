@@ -1,6 +1,6 @@
 #![allow(clippy::new_without_default)]
 
-use super::Allocator;
+use super::{Allocator, BlockKind};
 use crate::visualizer::{
     render_allocation_reports_ui, AllocationReportVisualizeSettings, ColorScheme,
     MemoryChunksVisualizationSettings,
@@ -112,6 +112,9 @@ impl AllocatorVisualizer {
                                             "mapped pointer: {:#p}",
                                             mapped_ptr.0.as_ptr()
                                         ));
+                                    }
+                                    if block.kind == BlockKind::WritableImages {
+                                        ui.label("Images that the GPU can write");
                                     }
                                     if block.dedicated_allocation {
                                         ui.label("Dedicated Allocation");

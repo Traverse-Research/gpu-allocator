@@ -17,6 +17,7 @@ include = [
     "/LICENSE-*",
     "/src",
     "/examples",
+    "/tests",
 ]
 
 [package.metadata.docs.rs]
@@ -87,6 +88,10 @@ required-features = ["d3d12"]
 [[example]]
 name = "metal-buffer"
 required-features = ["metal"]
+
+[[test]]
+name = "vulkan_writable_images"
+required-features = ["vulkan"]
 
 [features]
 std = ["presser/std"]
