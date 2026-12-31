@@ -800,8 +800,17 @@ impl Allocator {
             return Err(AllocationError::InvalidAllocationCreateDesc);
         }
 
+        if desc.location == MemoryLocation::GpuPreferMappable {
+            return self.allocate_prefer_mappable(
+                desc,
+                #[cfg(feature = "std")]
+                &backtrace,
+            );
+        }
+
         let mem_loc_preferred_bits = match desc.location {
             MemoryLocation::GpuOnly => vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            MemoryLocation::GpuPreferMappable => unreachable!(),
             MemoryLocation::CpuToGpu => {
                 vk::MemoryPropertyFlags::HOST_VISIBLE
                     | vk::MemoryPropertyFlags::HOST_COHERENT
@@ -820,6 +829,7 @@ impl Allocator {
         if memory_type_index_opt.is_none() {
             let mem_loc_required_bits = match desc.location {
                 MemoryLocation::GpuOnly => vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                MemoryLocation::GpuPreferMappable => unreachable!(),
                 MemoryLocation::CpuToGpu | MemoryLocation::GpuToCpu => {
                     vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
                 }
@@ -928,6 +938,70 @@ impl Allocator {
                 }
             }
         }
+    }
+
+    /// Like VMA's `FindMemoryPreferences()` for sequential host writes that allow a transfer
+    /// instead: prefer `DEVICE_LOCAL | HOST_VISIBLE` memory without `HOST_CACHED`, then cached,
+    /// then `DEVICE_LOCAL` memory that can't be mapped. Like VMA, move on to the next memory type
+    /// when an allocation fails, e.g. because a 256 MiB BAR without resizable BAR is full.
+    fn allocate_prefer_mappable(
+        &mut self,
+        desc: &AllocationCreateDesc<'_>,
+        #[cfg(feature = "std")] backtrace: &Arc<Backtrace>,
+    ) -> Result<Allocation> {
+        let mappable = vk::MemoryPropertyFlags::DEVICE_LOCAL
+            | vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT;
+        // Protected and lazily allocated memory can't hold uploaded data, and device-coherent AMD
+        // memory may only be allocated with the `deviceCoherentMemory` feature enabled.
+        let unusable = vk::MemoryPropertyFlags::PROTECTED
+            | vk::MemoryPropertyFlags::LAZILY_ALLOCATED
+            | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD;
+        let rank = |properties: vk::MemoryPropertyFlags| {
+            if properties.intersects(unusable) {
+                None
+            } else if properties.contains(mappable) {
+                Some(
+                    if properties.contains(vk::MemoryPropertyFlags::HOST_CACHED) {
+                        1
+                    } else {
+                        0
+                    },
+                )
+            } else if properties.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                Some(2)
+            } else {
+                None
+            }
+        };
+
+        let mut result = Err(AllocationError::NoCompatibleMemoryTypeFound);
+        for wanted_rank in 0..=2 {
+            for memory_type in &mut self.memory_types {
+                if (1 << memory_type.memory_type_index) & desc.requirements.memory_type_bits == 0
+                    || rank(memory_type.memory_properties) != Some(wanted_rank)
+                {
+                    continue;
+                }
+                // Do not try to create a block if the heap is smaller than the required size (avoids validation warnings).
+                if desc.requirements.size > self.memory_heaps[memory_type.heap_index].size {
+                    result = Err(AllocationError::OutOfMemory);
+                    continue;
+                }
+                result = memory_type.allocate(
+                    &self.device,
+                    desc,
+                    self.buffer_image_granularity,
+                    #[cfg(feature = "std")]
+                    backtrace.clone(),
+                    &self.allocation_sizes,
+                );
+                if result.is_ok() {
+                    return result;
+                }
+            }
+        }
+        result
     }
 
     fn find_memorytype_index(
