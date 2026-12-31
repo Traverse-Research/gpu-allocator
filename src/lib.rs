@@ -58,6 +58,7 @@
 //!         requirements,
 //!         location: MemoryLocation::CpuToGpu,
 //!         linear: true, // Buffers are always linear
+//!         image_usage: vk::ImageUsageFlags::empty(), // Not an image
 //!         allocation_scheme: AllocationScheme::GpuAllocatorManaged,
 //!     }).unwrap();
 //!
@@ -320,7 +321,9 @@ impl Default for AllocatorDebugSettings {
 ///
 /// As a rule of thumb, the allocator will start with the minimum block size
 /// and double the size with each new allocation, up to the specified maximum
-/// block size. This growth is tracked independently for each memory type.
+/// block size. This growth is tracked independently for each memory type, and on
+/// Vulkan also for blocks with images that the GPU can write, see
+/// `vulkan::AllocationCreateDesc::image_usage`.
 /// The block size also decreases when blocks are deallocated.
 ///
 /// # Example

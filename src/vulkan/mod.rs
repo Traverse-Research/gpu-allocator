@@ -43,6 +43,18 @@ pub struct AllocationCreateDesc<'a> {
     pub location: MemoryLocation,
     /// If the resource is linear (buffer / linear texture) or a regular (tiled) texture.
     pub linear: bool,
+    /// The usage that the image was created with, or empty for a buffer.
+    ///
+    /// This is a hint for where to place the image. Images that the GPU can write other than by
+    /// transfer commands share memory blocks with each other, and with other resources only when a
+    /// new block can't be allocated.
+    ///
+    /// On an RTX 4070 Ti, an image with [`vk::ImageUsageFlags::STORAGE`] or
+    /// [`vk::ImageUsageFlags::COLOR_ATTACHMENT`] slows down reads of everything else in its block,
+    /// even if nothing ever writes it, once shaders read across more than about 256 MiB of such
+    /// blocks. The block stays slow after the image is destroyed, until the block itself is freed.
+    /// Depth, stencil and video images are kept apart as a precaution.
+    pub image_usage: vk::ImageUsageFlags,
     /// Determines how this allocation should be managed.
     pub allocation_scheme: AllocationScheme,
 }
@@ -340,17 +352,49 @@ unsafe impl presser::Slab for Allocation {
     }
 }
 
+/// What a [`MemoryBlock`] is meant for, see [`AllocationCreateDesc::image_usage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockKind {
+    General,
+    WritableImages,
+}
+
+impl BlockKind {
+    fn for_image_usage(usage: vk::ImageUsageFlags) -> Self {
+        let writable = vk::ImageUsageFlags::STORAGE
+            | vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+            | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
+            | vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR;
+        if usage.intersects(writable) {
+            Self::WritableImages
+        } else {
+            Self::General
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::General => Self::WritableImages,
+            Self::WritableImages => Self::General,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct MemoryBlock {
     pub(crate) device_memory: vk::DeviceMemory,
     pub(crate) size: u64,
     pub(crate) mapped_ptr: Option<SendSyncPtr>,
     pub(crate) sub_allocator: Box<dyn SubAllocator>,
+    pub(crate) kind: BlockKind,
     #[cfg(feature = "visualizer")]
     pub(crate) dedicated_allocation: bool,
 }
 
 impl MemoryBlock {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         device: &ash::Device,
         size: u64,
@@ -359,6 +403,7 @@ impl MemoryBlock {
         buffer_device_address: bool,
         allocation_scheme: AllocationScheme,
         requires_personal_block: bool,
+        kind: BlockKind,
     ) -> Result<Self> {
         let device_memory = {
             let alloc_info = vk::MemoryAllocateInfo::default()
@@ -432,6 +477,7 @@ impl MemoryBlock {
             size,
             mapped_ptr,
             sub_allocator,
+            kind,
             #[cfg(feature = "visualizer")]
             dedicated_allocation: allocation_scheme != AllocationScheme::GpuAllocatorManaged,
         })
@@ -454,10 +500,104 @@ pub(crate) struct MemoryType {
     pub(crate) heap_index: usize,
     pub(crate) mappable: bool,
     pub(crate) active_general_blocks: usize,
+    pub(crate) active_writable_image_blocks: usize,
     pub(crate) buffer_device_address: bool,
 }
 
 impl MemoryType {
+    /// The number of blocks of this kind that take sub-allocations.
+    fn active_blocks_mut(&mut self, kind: BlockKind) -> &mut usize {
+        match kind {
+            BlockKind::General => &mut self.active_general_blocks,
+            BlockKind::WritableImages => &mut self.active_writable_image_blocks,
+        }
+    }
+
+    /// Sub-allocates from the blocks of this kind that exist already. Returns `None` if they are full.
+    fn allocate_from_existing_blocks(
+        &mut self,
+        kind: BlockKind,
+        desc: &AllocationCreateDesc<'_>,
+        allocation_type: AllocationType,
+        granularity: u64,
+        #[cfg(feature = "std")] backtrace: &Arc<Backtrace>,
+    ) -> Result<Option<Allocation>> {
+        for (mem_block_i, mem_block) in self.memory_blocks.iter_mut().enumerate().rev() {
+            if let Some(mem_block) = mem_block {
+                if mem_block.kind != kind {
+                    continue;
+                }
+
+                let allocation = mem_block.sub_allocator.allocate(
+                    desc.requirements.size,
+                    desc.requirements.alignment,
+                    allocation_type,
+                    granularity,
+                    desc.name,
+                    #[cfg(feature = "std")]
+                    Arc::clone(backtrace),
+                );
+
+                match allocation {
+                    Ok((offset, chunk_id)) => {
+                        let mapped_ptr = if let Some(SendSyncPtr(mapped_ptr)) = mem_block.mapped_ptr
+                        {
+                            let offset_ptr = unsafe { mapped_ptr.as_ptr().add(offset as usize) };
+                            core::ptr::NonNull::new(offset_ptr).map(SendSyncPtr)
+                        } else {
+                            None
+                        };
+                        return Ok(Some(Allocation {
+                            chunk_id: Some(chunk_id),
+                            offset,
+                            size: desc.requirements.size,
+                            memory_block_index: mem_block_i,
+                            memory_type_index: self.memory_type_index,
+                            device_memory: mem_block.device_memory,
+                            memory_properties: self.memory_properties,
+                            mapped_ptr,
+                            dedicated_allocation: false,
+                            name: Some(desc.name.into()),
+                        }));
+                    }
+                    Err(err) => match err {
+                        AllocationError::OutOfMemory => {} // Block is full, continue search.
+                        _ => return Err(err),              // Unhandled error, return.
+                    },
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// For when no new block can be allocated. Prefers blocks of this kind, but slower memory is
+    /// better than none.
+    fn allocate_from_any_existing_block(
+        &mut self,
+        kind: BlockKind,
+        desc: &AllocationCreateDesc<'_>,
+        allocation_type: AllocationType,
+        granularity: u64,
+        #[cfg(feature = "std")] backtrace: &Arc<Backtrace>,
+    ) -> Result<Allocation> {
+        for kind in [kind, kind.other()] {
+            let allocation = self.allocate_from_existing_blocks(
+                kind,
+                desc,
+                allocation_type,
+                granularity,
+                #[cfg(feature = "std")]
+                backtrace,
+            )?;
+            if let Some(allocation) = allocation {
+                return Ok(allocation);
+            }
+        }
+
+        Err(AllocationError::OutOfMemory)
+    }
+
     fn allocate(
         &mut self,
         device: &ash::Device,
@@ -476,7 +616,9 @@ impl MemoryType {
             .memory_properties
             .contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
 
-        let memblock_size = allocation_sizes.get_memblock_size(is_host, self.active_general_blocks);
+        let kind = BlockKind::for_image_usage(desc.image_usage);
+        let active_blocks = *self.active_blocks_mut(kind);
+        let memblock_size = allocation_sizes.get_memblock_size(is_host, active_blocks);
 
         let size = desc.requirements.size;
         let alignment = desc.requirements.alignment;
@@ -486,7 +628,7 @@ impl MemoryType {
 
         // Create a dedicated block for large memory allocations or allocations that require dedicated memory allocations.
         if dedicated_allocation || requires_personal_block {
-            let mem_block = MemoryBlock::new(
+            let mem_block = match MemoryBlock::new(
                 device,
                 size,
                 self.memory_type_index,
@@ -494,7 +636,21 @@ impl MemoryType {
                 self.buffer_device_address,
                 desc.allocation_scheme,
                 requires_personal_block,
-            )?;
+                kind,
+            ) {
+                // A block that has grown further can still have room.
+                Err(AllocationError::OutOfMemory) if !dedicated_allocation => {
+                    return self.allocate_from_any_existing_block(
+                        kind,
+                        desc,
+                        allocation_type,
+                        granularity,
+                        #[cfg(feature = "std")]
+                        &backtrace,
+                    )
+                }
+                mem_block => mem_block?,
+            };
 
             let mut block_index = None;
             for (i, block) in self.memory_blocks.iter().enumerate() {
@@ -543,52 +699,19 @@ impl MemoryType {
             });
         }
 
-        let mut empty_block_index = None;
-        for (mem_block_i, mem_block) in self.memory_blocks.iter_mut().enumerate().rev() {
-            if let Some(mem_block) = mem_block {
-                let allocation = mem_block.sub_allocator.allocate(
-                    size,
-                    alignment,
-                    allocation_type,
-                    granularity,
-                    desc.name,
-                    #[cfg(feature = "std")]
-                    backtrace.clone(),
-                );
-
-                match allocation {
-                    Ok((offset, chunk_id)) => {
-                        let mapped_ptr = if let Some(SendSyncPtr(mapped_ptr)) = mem_block.mapped_ptr
-                        {
-                            let offset_ptr = unsafe { mapped_ptr.as_ptr().add(offset as usize) };
-                            core::ptr::NonNull::new(offset_ptr).map(SendSyncPtr)
-                        } else {
-                            None
-                        };
-                        return Ok(Allocation {
-                            chunk_id: Some(chunk_id),
-                            offset,
-                            size,
-                            memory_block_index: mem_block_i,
-                            memory_type_index: self.memory_type_index,
-                            device_memory: mem_block.device_memory,
-                            memory_properties: self.memory_properties,
-                            mapped_ptr,
-                            dedicated_allocation: false,
-                            name: Some(desc.name.into()),
-                        });
-                    }
-                    Err(err) => match err {
-                        AllocationError::OutOfMemory => {} // Block is full, continue search.
-                        _ => return Err(err),              // Unhandled error, return.
-                    },
-                }
-            } else if empty_block_index.is_none() {
-                empty_block_index = Some(mem_block_i);
-            }
+        let existing = self.allocate_from_existing_blocks(
+            kind,
+            desc,
+            allocation_type,
+            granularity,
+            #[cfg(feature = "std")]
+            &backtrace,
+        )?;
+        if let Some(allocation) = existing {
+            return Ok(allocation);
         }
 
-        let new_memory_block = MemoryBlock::new(
+        let new_memory_block = match MemoryBlock::new(
             device,
             memblock_size,
             self.memory_type_index,
@@ -596,8 +719,22 @@ impl MemoryType {
             self.buffer_device_address,
             desc.allocation_scheme,
             false,
-        )?;
+            kind,
+        ) {
+            Err(AllocationError::OutOfMemory) => {
+                return self.allocate_from_any_existing_block(
+                    kind,
+                    desc,
+                    allocation_type,
+                    granularity,
+                    #[cfg(feature = "std")]
+                    &backtrace,
+                )
+            }
+            new_memory_block => new_memory_block?,
+        };
 
+        let empty_block_index = self.memory_blocks.iter().position(Option::is_none);
         let new_block_index = if let Some(block_index) = empty_block_index {
             self.memory_blocks[block_index] = Some(new_memory_block);
             block_index
@@ -606,7 +743,7 @@ impl MemoryType {
             self.memory_blocks.len() - 1
         };
 
-        self.active_general_blocks += 1;
+        *self.active_blocks_mut(kind) += 1;
 
         let mem_block = self.memory_blocks[new_block_index]
             .as_mut()
@@ -665,18 +802,20 @@ impl MemoryType {
         mem_block.sub_allocator.free(allocation.chunk_id)?;
 
         // We only want to destroy this now-empty block if it is either a dedicated/personal
-        // allocation, or a block supporting sub-allocations that is not the last one (ensuring
-        // there's always at least one block/allocator readily available).
+        // allocation, or a block supporting sub-allocations that is not the last one of its kind
+        // (ensuring there's always at least one block/allocator readily available).
+        let is_empty = mem_block.sub_allocator.is_empty();
+        let supports_general_allocations = mem_block.sub_allocator.supports_general_allocations();
+        let kind = mem_block.kind;
         let is_dedicated_or_not_last_general_block =
-            !mem_block.sub_allocator.supports_general_allocations()
-                || self.active_general_blocks > 1;
-        if mem_block.sub_allocator.is_empty() && is_dedicated_or_not_last_general_block {
+            !supports_general_allocations || *self.active_blocks_mut(kind) > 1;
+        if is_empty && is_dedicated_or_not_last_general_block {
             let block = self.memory_blocks[block_idx]
                 .take()
                 .ok_or_else(|| AllocationError::Internal("Memory block must be Some.".into()))?;
 
-            if block.sub_allocator.supports_general_allocations() {
-                self.active_general_blocks -= 1;
+            if supports_general_allocations {
+                *self.active_blocks_mut(kind) -= 1;
             }
 
             block.destroy(device);
@@ -752,6 +891,7 @@ impl Allocator {
                     .property_flags
                     .contains(vk::MemoryPropertyFlags::HOST_VISIBLE),
                 active_general_blocks: 0,
+                active_writable_image_blocks: 0,
                 buffer_device_address: desc.buffer_device_address,
             })
             .collect::<Vec<_>>();
